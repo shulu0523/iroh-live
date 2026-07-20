@@ -1155,9 +1155,19 @@ fn input_callback(state: &mut InputCallbackState, data: &[f32]) {
 
         // Process through AEC: drains render reference, runs render frames,
         // then processes capture frames.
-        state
-            .aec
-            .process_stereo_interleaved(stereo_buf, chunk_frames);
+        // Wrapped in catch_unwind to prevent AEC panics from reaching the
+        // real-time audio callback's abort_on_panic (which would SIGABRT on Android).
+        // On panic, permanently disable AEC for this stream — the internal
+        // AudioProcessing state is inconsistent after a partial update.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state
+                .aec
+                .process_stereo_interleaved(stereo_buf, chunk_frames);
+        }))
+        .is_err()
+        {
+            state.aec.mark_panicked();
+        }
 
         // Distribute processed capture audio to all input stream producers.
         for entry in &mut state.entries {
@@ -1529,6 +1539,8 @@ impl AudioDriver {
                         })
                         .ok();
                 }
+
+                debug!("shulu input_device_rate: {}", input_device_rate);
 
                 let aec_state = AecState::new(
                     self.aec_processor.clone(),

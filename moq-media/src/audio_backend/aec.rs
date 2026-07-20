@@ -129,11 +129,15 @@ mod processor {
                 }
                 return Ok(());
             }
-            self.0
-                .processor
-                .lock()
-                .expect("poisoned")
-                .process_capture_f32_with_config(src, input_config, output_config, dest)
+            match self.0.processor.lock() {
+                Ok(mut guard) => {
+                    guard.process_capture_f32_with_config(src, input_config, output_config, dest)
+                }
+                Err(poisoned) => {
+                    tracing::warn!("AEC capture mutex poisoned, recovering");
+                    poisoned.into_inner().process_capture_f32_with_config(src, input_config, output_config, dest)
+                }
+            }
         }
 
         /// Processes a render (playback) audio frame with explicit stream configs.
@@ -153,22 +157,27 @@ mod processor {
                 }
                 return Ok(());
             }
-            self.0
-                .processor
-                .lock()
-                .expect("poisoned")
-                .process_render_f32_with_config(src, input_config, output_config, dest)
+            match self.0.processor.lock() {
+                Ok(mut guard) => {
+                    guard.process_render_f32_with_config(src, input_config, output_config, dest)
+                }
+                Err(poisoned) => {
+                    tracing::warn!("AEC render mutex poisoned, recovering");
+                    poisoned.into_inner().process_render_f32_with_config(src, input_config, output_config, dest)
+                }
+            }
         }
 
         #[allow(unused, reason = "API reserved for future use")]
         pub(crate) fn set_stream_delay(&self, delay_ms: u32) {
             debug!("updating stream delay to {delay_ms}ms");
-            let _ = self
-                .0
-                .processor
-                .lock()
-                .expect("poisoned")
-                .set_stream_delay_ms(delay_ms as i32);
+            let _ = match self.0.processor.lock() {
+                Ok(mut guard) => guard.set_stream_delay_ms(delay_ms as i32),
+                Err(poisoned) => {
+                    tracing::warn!("AEC delay mutex poisoned, recovering");
+                    poisoned.into_inner().set_stream_delay_ms(delay_ms as i32)
+                }
+            };
         }
     }
 }
@@ -204,6 +213,16 @@ mod state {
         stream_config: StreamConfig,
         frame_size: usize,
 
+        /// Set to `true` after a panic inside sonora's AudioProcessing.
+        /// Once set, AEC is permanently bypassed for the lifetime of this
+        /// stream. A panic leaves the internal state (FrameBlocker buffers,
+        /// echo canceller delay estimates, etc.) partially updated and
+        /// inconsistent — continuing to use it causes cascading panics
+        /// (each caught by `catch_unwind`, but each poisoning the Mutex
+        /// again). On Android's AAudio backend, any uncaught panic in the
+        /// callback triggers `abort_on_panic` → SIGABRT.
+        panicked: bool,
+
         /// Render reference consumer (from output callback).
         render_ref_cons: ringbuf::HeapCons<f32>,
 
@@ -236,6 +255,12 @@ mod state {
         /// - `render_ref_cons`: consumer end of the SPSC ring buffer that the
         ///   output callback writes mixed stereo into.
         /// - `enabled`: shared flag for dynamic AEC enable/disable.
+        /// - `device_rate_hz`: actual sample rate of the cpal input/output
+        ///   streams. Must match the rate at which samples arrive in the
+        ///   callbacks so that sonora receives correctly-sized 10ms frames.
+        ///   Using a different rate causes buffer state corruption inside
+        ///   sonora's FrameBlocker (debug_assert failure → panic → SIGABRT
+        ///   on Android's abort_on_panic cpal backend).
         pub(crate) fn new(
             processor: AecProcessor,
             render_ref_cons: ringbuf::HeapCons<f32>,
@@ -247,6 +272,7 @@ mod state {
                 enabled,
                 stream_config: StreamConfig::new(super::super::INTERNAL_RATE, 2),
                 frame_size,
+                panicked: false,
                 render_ref_cons,
                 render_buf_l: VecDeque::with_capacity(BUF_CAPACITY),
                 render_buf_r: VecDeque::with_capacity(BUF_CAPACITY),
@@ -262,6 +288,13 @@ mod state {
             }
         }
 
+        /// Marks the AEC state as panicked, permanently disabling AEC
+        /// processing for this stream. Called from the input callback when
+        /// `catch_unwind` catches a panic from sonora.
+        pub(crate) fn mark_panicked(&mut self) {
+            self.panicked = true;
+        }
+
         /// Processes stereo interleaved audio in-place.
         ///
         /// 1. Drains the render reference ring buffer and processes render
@@ -272,6 +305,23 @@ mod state {
         ///
         /// Called from the input callback. No allocation occurs.
         pub(crate) fn process_stereo_interleaved(&mut self, buf: &mut [f32], num_frames: usize) {
+            // After a panic inside sonora, the AudioProcessing internal state
+            // (FrameBlocker buffers, echo canceller, etc.) is inconsistent.
+            // Bypass all AEC processing to prevent cascading panics. Audio
+            // passes through without echo cancellation.
+            if self.panicked {
+                // Still drain the render reference ring buffer to prevent
+                // unbounded growth from the output callback's writes.
+                let available = self.render_ref_cons.occupied_len();
+                if available > 0 {
+                    let to_read = available.min(self.render_scratch.len());
+                    let _ = self
+                        .render_ref_cons
+                        .pop_slice(&mut self.render_scratch[..to_read]);
+                }
+                return;
+            }
+
             let enabled = self.enabled.load(Ordering::Relaxed);
 
             // 1. Drain render reference ring buffer into per-channel render buffers.
