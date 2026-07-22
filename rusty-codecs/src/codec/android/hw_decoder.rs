@@ -128,9 +128,32 @@ impl VideoDecoder for AndroidHwDecoder {
             .start()
             .map_err(|e| anyhow::anyhow!("MediaCodec start failed: {e:?}"))?;
 
+        // Query stride and slice-height from the output format immediately
+        // after start() so the first frames use correct alignment values
+        // rather than the defaults (width/height).
+        let out_format = codec.output_format();
+        let stride = out_format
+            .i32("stride")
+            .map(|s| s as u32)
+            .unwrap_or(width);
+        let slice_height = out_format
+            .i32("slice-height")
+            .map(|sh| sh as u32)
+            .unwrap_or(height);
+        let actual_width = out_format
+            .i32(KEY_WIDTH)
+            .map(|w| w as u32)
+            .unwrap_or(width);
+        let actual_height = out_format
+            .i32(KEY_HEIGHT)
+            .map(|h| h as u32)
+            .unwrap_or(height);
+
         tracing::info!(
-            width,
-            height,
+            width = actual_width,
+            height = actual_height,
+            stride,
+            slice_height,
             "H.264 Android HW decoder ready (ImageReader surface output)"
         );
 
@@ -138,10 +161,10 @@ impl VideoDecoder for AndroidHwDecoder {
             codec,
             image_reader,
             nal_format,
-            decoded_width: width,
-            decoded_height: height,
-            stride: width,
-            slice_height: height,
+            decoded_width: actual_width,
+            decoded_height: actual_height,
+            stride,
+            slice_height,
             pending_frames: VecDeque::new(),
         })
     }
@@ -251,13 +274,13 @@ impl AndroidHwDecoder {
                             anyhow::anyhow!("decoder release output buffer (render) failed: {e:?}")
                         })?;
 
-                    // Acquire the rendered image from the ImageReader.
-                    match self
-                        .image_reader
-                        .acquire_latest_image()
-                        .map_err(|e| anyhow::anyhow!("acquire_latest_image failed: {e:?}"))?
-                    {
-                        AcquireResult::Image(image) => {
+                    // Use acquire_next_image() instead of acquire_latest_image().
+                    // acquire_latest_image() may return an older frame whose underlying
+                    // HardwareBuffer has already been reclaimed by MediaCodec, causing
+                    // CodecErrorReclaimed when reading plane data. acquire_next_image()
+                    // waits for the next frame in the queue, ensuring we get a fresh image.
+                    match self.image_reader.acquire_next_image() {
+                        Ok(AcquireResult::Image(image)) => {
                             let w = self.decoded_width;
                             let h = self.decoded_height;
                             let y_stride = self.stride;
@@ -272,11 +295,14 @@ impl AndroidHwDecoder {
                             );
                             self.pending_frames.push_back(frame);
                         }
-                        AcquireResult::NoBufferAvailable => {
-                            tracing::trace!("ImageReader: no buffer available after release");
+                        Ok(AcquireResult::NoBufferAvailable) => {
+                            tracing::trace!("ImageReader: no buffer available");
                         }
-                        AcquireResult::MaxImagesAcquired => {
+                        Ok(AcquireResult::MaxImagesAcquired) => {
                             tracing::warn!("ImageReader: max images acquired, frame dropped");
+                        }
+                        Err(e) => {
+                            tracing::warn!("ImageReader acquire failed: {e}");
                         }
                     }
                 }

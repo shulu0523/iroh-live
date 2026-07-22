@@ -70,7 +70,7 @@ android = ["rusty-codecs/android"]
 av1 = ["rusty-codecs/av1"]
 
 capture = ["capture-camera", "capture-screen", "pipewire"]
-capture-camera = ["dep:rusty-capture", "rusty-capture/v4l2", "rusty-capture/camera-apple"]
+capture-camera = ["dep:rusty-capture", "rusty-capture/v4l2", "rusty-capture/camera-apple", "rusty-capture/nokhwa"]
 capture-screen = ["dep:rusty-capture", "rusty-capture/screen-apple"]
 capture-all = ["dep:rusty-capture", "rusty-capture/all"]
 

@@ -103,7 +103,36 @@ impl VideoDecoder for AndroidDecoder {
             .start()
             .map_err(|e| anyhow::anyhow!("MediaCodec decoder start failed: {e:?}"))?;
 
-        tracing::info!(width, height, "H.264 Android MediaCodec decoder ready");
+        // Query stride and slice-height from the output format immediately
+        // after start(). Without this, the first few frames would use the
+        // default values (width/height) which may not match the hardware
+        // alignment, causing corrupted NV12 extraction until the first
+        // OutputFormatChanged event arrives.
+        let out_format = codec.output_format();
+        let stride = out_format
+            .i32("stride")
+            .map(|s| s as u32)
+            .unwrap_or(width);
+        let slice_height = out_format
+            .i32("slice-height")
+            .map(|sh| sh as u32)
+            .unwrap_or(height);
+        let actual_width = out_format
+            .i32(KEY_WIDTH)
+            .map(|w| w as u32)
+            .unwrap_or(width);
+        let actual_height = out_format
+            .i32(KEY_HEIGHT)
+            .map(|h| h as u32)
+            .unwrap_or(height);
+
+        tracing::info!(
+            width = actual_width,
+            height = actual_height,
+            stride,
+            slice_height,
+            "H.264 Android MediaCodec decoder ready"
+        );
 
         Ok(Self {
             codec,
@@ -112,10 +141,10 @@ impl VideoDecoder for AndroidDecoder {
             scaler: Scaler::new(None),
             viewport_changed: None,
             last_timestamp: None,
-            decoded_width: width,
-            decoded_height: height,
-            stride: width,
-            slice_height: height,
+            decoded_width: actual_width,
+            decoded_height: actual_height,
+            stride,
+            slice_height,
             pending_frames: VecDeque::new(),
         })
     }

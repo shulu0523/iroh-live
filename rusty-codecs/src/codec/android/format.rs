@@ -111,9 +111,11 @@ pub(crate) fn encoder_format(
 
 /// Creates an `AMediaFormat` configured for H.264 decoding.
 ///
-/// Sets MIME type and dimensions. If SPS/PPS data is available (from an
-/// avcC record), it is set as `csd-0` and `csd-1` buffers with Annex B
-/// start code prefixes. Includes low-latency hints for real-time playback.
+/// Sets MIME type, dimensions, and explicitly requests `COLOR_FormatYUV420SemiPlanar`
+/// output so the decoder produces readable NV12 byte buffers instead of a
+/// vendor-private format. If SPS/PPS data is available (from an avcC record),
+/// it is set as `csd-0` and `csd-1` buffers with Annex B start code prefixes.
+/// Includes low-latency hints for real-time playback.
 pub(crate) fn decoder_format(
     width: u32,
     height: u32,
@@ -124,6 +126,11 @@ pub(crate) fn decoder_format(
     format.set_str(KEY_MIME, MIME_AVC);
     format.set_i32(KEY_WIDTH, width as i32);
     format.set_i32(KEY_HEIGHT, height as i32);
+    // Explicitly request NV12 output. Without this, some devices choose a
+    // vendor-private color format (e.g. 0x7FA00E06 / ImageFormat.PRIVATE)
+    // whose byte layout is undocumented, causing corrupted frames when we
+    // interpret the output buffer as standard NV12.
+    format.set_i32(KEY_COLOR_FORMAT, COLOR_FORMAT_YUV420_SEMI_PLANAR);
     // Low-latency decoding hints — best-effort, silently ignored on older API levels.
     // Reduces internal decoder buffering for real-time playback.
     format.set_i32(KEY_LOW_LATENCY, 1);
