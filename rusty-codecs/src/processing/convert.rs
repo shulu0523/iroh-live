@@ -391,6 +391,31 @@ pub fn nv12_to_bgra_data(
     Ok(bgra)
 }
 
+/// Convert NV21 bi-planar data (VU interleaved chroma) to RGBA (BT.601 limited range).
+///
+/// NV21 is identical to NV12 except the chroma plane has V before U in each
+/// interleaved pair. Some Android hardware decoders output NV21 despite
+/// requesting NV12, particularly when using Surface/ImageReader output mode.
+#[cfg_attr(
+    not(feature = "android"),
+    allow(dead_code, reason = "used by android hw decoder for NV21 output")
+)]
+pub fn nv21_to_rgba_data(
+    y_plane: &[u8],
+    y_stride: u32,
+    vu_plane: &[u8],
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    // NV21 has VU interleaving; swap each pair to get NV12 (UV) ordering.
+    let mut uv_swapped = vu_plane.to_vec();
+    for pair in uv_swapped.chunks_exact_mut(2) {
+        pair.swap(0, 1);
+    }
+    nv12_to_rgba_data(y_plane, y_stride, &uv_swapped, uv_stride, width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

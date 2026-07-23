@@ -115,7 +115,7 @@ impl VideoDecoder for AndroidDecoder {
             .unwrap_or(width);
         let slice_height = out_format
             .i32("slice-height")
-            .map(|sh| sh as u32)
+            .map(|sh| if sh > 0 { sh as u32 } else { height })
             .unwrap_or(height);
         let actual_width = out_format
             .i32(KEY_WIDTH)
@@ -270,7 +270,18 @@ impl AndroidDecoder {
                         continue;
                     }
 
-                    let raw = output_buf.buffer().to_vec();
+                    // Extract only the valid data region from the output
+                    // buffer using offset/size from the buffer info. Some
+                    // decoders place valid data at a non-zero offset.
+                    let offset = info.offset().max(0) as usize;
+                    let size = info.size().max(0) as usize;
+                    let buf = output_buf.buffer();
+                    let raw = if offset == 0 && size == buf.len() {
+                        buf.to_vec()
+                    } else {
+                        let end = (offset + size).min(buf.len());
+                        buf[offset..end].to_vec()
+                    };
                     let presentation_time_us = info.presentation_time_us().max(0) as u64;
 
                     self.codec
@@ -283,7 +294,8 @@ impl AndroidDecoder {
                     let w = self.decoded_width;
                     let h = self.decoded_height;
                     let stride = self.stride;
-                    let slice_h = self.slice_height;
+                    // Some decoders report slice_height = 0; fall back to height.
+                    let slice_h = if self.slice_height == 0 { h } else { self.slice_height };
                     let y_plane_size = (stride * slice_h) as usize;
                     let uv_plane_size = (stride * slice_h / 2) as usize;
 
@@ -291,6 +303,8 @@ impl AndroidDecoder {
                         tracing::warn!(
                             len = raw.len(),
                             expected = y_plane_size + uv_plane_size,
+                            stride,
+                            slice_h,
                             "decoder output buffer too small for NV12"
                         );
                         continue;
@@ -335,7 +349,8 @@ impl AndroidDecoder {
                         self.stride = self.decoded_width;
                     }
                     if let Some(sh) = format.i32("slice-height") {
-                        self.slice_height = sh as u32;
+                        // Some decoders report 0; fall back to height.
+                        self.slice_height = if sh > 0 { sh as u32 } else { self.decoded_height };
                     } else {
                         self.slice_height = self.decoded_height;
                     }

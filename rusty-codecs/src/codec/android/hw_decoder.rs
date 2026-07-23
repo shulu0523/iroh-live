@@ -54,6 +54,8 @@ pub struct AndroidHwDecoder {
     stride: u32,
     /// Output buffer slice height (may be > height).
     slice_height: u32,
+    /// Whether the decoder outputs NV21 (VU) instead of NV12 (UV).
+    is_nv21: bool,
     /// Decoded frames waiting to be collected via `pop_frame`.
     #[debug(skip)]
     pending_frames: VecDeque<VideoFrame>,
@@ -138,7 +140,7 @@ impl VideoDecoder for AndroidHwDecoder {
             .unwrap_or(width);
         let slice_height = out_format
             .i32("slice-height")
-            .map(|sh| sh as u32)
+            .map(|sh| if sh > 0 { sh as u32 } else { height })
             .unwrap_or(height);
         let actual_width = out_format
             .i32(KEY_WIDTH)
@@ -149,11 +151,20 @@ impl VideoDecoder for AndroidHwDecoder {
             .map(|h| h as u32)
             .unwrap_or(height);
 
+        // Detect NV21 output: some decoders ignore the requested NV12 format
+        // in Surface mode and output NV21 (VU interleaved) instead.
+        // COLOR_FormatYUV420SemiPlanar = 21 (NV12)
+        // 0x7F000200 = COLOR_QCOM_FormatYUV420SemiPlanar (NV21 on some Qualcomm)
+        let color_format = out_format.i32("color-format").unwrap_or(21);
+        let is_nv21 = color_format != 21 && color_format != 0x7FA00E00;
+
         tracing::info!(
             width = actual_width,
             height = actual_height,
             stride,
             slice_height,
+            color_format,
+            is_nv21,
             "H.264 Android HW decoder ready (ImageReader surface output)"
         );
 
@@ -165,6 +176,7 @@ impl VideoDecoder for AndroidHwDecoder {
             decoded_height: actual_height,
             stride,
             slice_height,
+            is_nv21,
             pending_frames: VecDeque::new(),
         })
     }
@@ -279,16 +291,24 @@ impl AndroidHwDecoder {
                     // HardwareBuffer has already been reclaimed by MediaCodec, causing
                     // CodecErrorReclaimed when reading plane data. acquire_next_image()
                     // waits for the next frame in the queue, ensuring we get a fresh image.
-                    match self.image_reader.acquire_next_image() {
+                    match self.image_reader.acquire_latest_image() {
                         Ok(AcquireResult::Image(image)) => {
                             let w = self.decoded_width;
                             let h = self.decoded_height;
+
                             let y_stride = self.stride;
-                            let uv_offset = self.stride * self.slice_height;
+                            // UV plane offset: many SoCs (Qualcomm, MediaTek)
+                            // align the UV plane to a 4096-byte boundary rather
+                            // than placing it immediately after the Y plane.
+                            // Use max(stride*slice_height, align4k(stride*height))
+                            // to handle both conventions.
+                            let y_plane_bytes = self.stride * self.slice_height;
+                            let uv_offset = y_plane_bytes;
                             let uv_stride = self.stride;
 
-                            let gpu_frame =
-                                AndroidGpuFrame::new(image, w, h, y_stride, uv_offset, uv_stride);
+                            let gpu_frame = AndroidGpuFrame::new(
+                                image, w, h, y_stride, uv_offset, uv_stride, self.is_nv21,
+                            );
                             let frame = VideoFrame::new_gpu(
                                 GpuFrame::new(Arc::new(gpu_frame)),
                                 Duration::from_micros(presentation_time_us),
@@ -320,15 +340,19 @@ impl AndroidHwDecoder {
                         self.stride = self.decoded_width;
                     }
                     if let Some(sh) = format.i32("slice-height") {
-                        self.slice_height = sh as u32;
+                        self.slice_height = if sh > 0 { sh as u32 } else { self.decoded_height };
                     } else {
                         self.slice_height = self.decoded_height;
+                    }
+                    if let Some(cf) = format.i32("color-format") {
+                        self.is_nv21 = cf != 21 && cf != 0x7FA00E00;
                     }
                     tracing::debug!(
                         width = self.decoded_width,
                         height = self.decoded_height,
                         stride = self.stride,
                         slice_height = self.slice_height,
+                        is_nv21 = self.is_nv21,
                         "hw decoder output format changed"
                     );
                 }

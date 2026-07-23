@@ -115,15 +115,18 @@ impl VideoDecoder for DynamicVideoDecoder {
                     _playback_config.backend,
                     crate::format::DecoderBackend::Auto
                 ) {
-                    // Prefer zero-copy HW decoder; fall back to ByteBuffer decoder.
+                    // Use ByteBuffer decoder directly — the HW decoder's
+                    // ImageReader/HardwareBuffer path has GPU sync issues
+                    // on some devices causing green line artifacts.
+                    if let Ok(dec) = super::android::AndroidDecoder::new(config, _playback_config) {
+                        tracing::info!("using Android MediaCodec decoder (ByteBuffer)");
+                        return Ok(Self::AndroidH264(Box::new(dec)));
+                    }
+                    // Fallback to HW decoder if ByteBuffer fails.
                     if let Ok(dec) = super::android::AndroidHwDecoder::new(config, _playback_config)
                     {
                         tracing::info!("using Android MediaCodec HW decoder (ImageReader)");
                         return Ok(Self::AndroidHwH264(Box::new(dec)));
-                    }
-                    if let Ok(dec) = super::android::AndroidDecoder::new(config, _playback_config) {
-                        tracing::info!("using Android MediaCodec decoder (ByteBuffer)");
-                        return Ok(Self::AndroidH264(Box::new(dec)));
                     }
                 }
                 tracing::info!("using software H.264 decoder");
