@@ -229,7 +229,7 @@ impl IncomingSessionStream {
 ///
 /// The MoQ handshake has already completed. The application can inspect
 /// the remote peer's identity before deciding to accept or reject.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IncomingSession {
     session: MoqSession,
 }
@@ -248,6 +248,15 @@ impl IncomingSession {
     /// Rejects the session, closing the connection.
     pub fn reject(self) {
         self.session.close(1u32, b"rejected");
+    }
+
+    /// Resolves when the underlying connection is closed (by either side).
+    ///
+    /// Does not consume the session, so the application can keep using it to
+    /// `accept`/`reject` while also watching for the caller cancelling the call
+    /// (dropping the connection) while we are still ringing.
+    pub async fn closed(&self) {
+        let _ = self.session.closed().await;
     }
 }
 
@@ -462,7 +471,11 @@ impl Actor {
                         Err(err) => tracing::error!("connect task panicked: {err}"),
                         Ok((endpoint_id, Ok(session))) => {
                             info!(remote=%endpoint_id.fmt_short(), "connected");
-                            self.handle_session(session);
+                            // Outbound connection succeeded: this is our own dial,
+                            // NOT an incoming call. It must not be reported as
+                            // incoming, otherwise the local node would believe it
+                            // received a call from the peer it just dialed.
+                            self.handle_session(session, false);
                         }
                         Ok((endpoint_id, Err(err))) => {
                             info!(remote=%endpoint_id.fmt_short(), "connect failed: {err:#}");
@@ -482,7 +495,8 @@ impl Actor {
         match msg {
             ActorMessage::HandleSession { session } => {
                 info!(remote=%session.remote_id().fmt_short(), "accepted incoming connection");
-                self.handle_session(*session);
+                // A remote peer dialed us: this is a genuine incoming call.
+                self.handle_session(*session, true);
             }
             ActorMessage::LocalBroadcast {
                 broadcast_name: name,
@@ -496,14 +510,21 @@ impl Actor {
         }
     }
 
-    fn handle_session(&mut self, session: MoqSession) {
+    fn handle_session(&mut self, session: MoqSession, is_incoming: bool) {
         let remote = session.remote_id();
         for (name, producer) in self.publishing.iter() {
             session.publish(name.as_str(), producer.consume());
         }
         self.sessions.insert(remote, session.clone());
-        // Notify incoming session subscribers (best-effort, ok if no receivers).
-        self.incoming_session_tx.send(session.clone()).ok();
+        // Only notify incoming-session subscribers for sessions that were
+        // actually accepted from a remote peer. Sessions created by our own
+        // outbound `connect` (dial) must NOT be reported as incoming, otherwise
+        // the local node would believe it received a call from the peer it just
+        // dialed — making the *caller* show an incoming-call UI.
+        if is_incoming {
+            // Notify incoming session subscribers (best-effort, ok if no receivers).
+            self.incoming_session_tx.send(session.clone()).ok();
+        }
         for reply in self.pending_connects.remove(&remote).into_iter().flatten() {
             reply.send(Ok(session.clone())).ok();
         }
