@@ -24,6 +24,7 @@ pub use controller::{
 };
 use hang::catalog::{Audio, AudioConfig, Video, VideoConfig};
 use moq_lite::{Broadcast, BroadcastProducer, TrackProducer};
+use crate::metadata::{meta_track, MetadataPublisher};
 use n0_error::{Result, StdResultExt};
 use n0_future::task::AbortOnDropHandle;
 use tokio::sync::watch;
@@ -237,9 +238,24 @@ impl LocalBroadcast {
         let mut producer = Broadcast::default().produce();
         let catalog = CatalogProducer::new(&mut producer).expect("not closed");
 
+        // Always publish the capture-wall-clock metadata track so subscribers
+        // can compute true end-to-end (capture → display) latency. The producer
+        // handle is shared (cloned) into each encoder pipeline. Failure here is
+        // non-fatal: metadata simply stays `None` and e2e latency is disabled —
+        // but we log it so the failure is diagnosable instead of silently
+        // producing `e2eLatencyMs: 0` on every receiver forever.
+        let meta = match producer.create_track(meta_track()).anyerr() {
+            Ok(track) => Some(MetadataPublisher::new(track)),
+            Err(e) => {
+                warn!("failed to create capture-wall-clock metadata track (e2e latency disabled): {e:#}");
+                None
+            }
+        };
+        let mut state = State::new(catalog);
+        state.metadata = meta;
+
         let stats = crate::stats::PublishStats::default();
 
-        let mut state = State::new(catalog);
         state.stats = Some(stats.encode.clone());
         let state = Arc::new(Mutex::new(state));
 
@@ -417,7 +433,7 @@ impl LocalBroadcast {
                 let video = Video {
                     renditions: configs,
                     display: None,
-                    rotation: None,
+                    rotation: state.video_rotation,
                     flip: None,
                 };
                 // Tear down existing video, install new input, then publish catalog.
@@ -483,6 +499,37 @@ impl VideoPublisher<'_> {
         presets: impl IntoIterator<Item = crate::format::VideoPreset>,
     ) -> Result<()> {
         self.set(VideoInput::new(source, codec, presets))
+    }
+
+    /// Advertises the display rotation (degrees, clockwise) of the published
+    /// video in the catalog's `Video.rotation`.
+    ///
+    /// Subscribers use this to orient decoded frames on the display side
+    /// (GPU/canvas) instead of the sender transforming pixels, keeping the
+    /// send path free of any rotate/scale CPU cost. `None` resolves to 0°
+    /// (no rotation).
+    ///
+    /// If the video is already configured, the catalog is republished
+    /// immediately with the updated rotation.
+    pub fn set_rotation(&self, rotation: Option<f64>) -> Result<()> {
+        let mut state = self.broadcast.state.lock().expect("poisoned");
+        state.video_rotation = rotation;
+        if let Some(input) = &state.video {
+            let configs = match input {
+                VideoInput::Renditions(renditions) => renditions.available_renditions()?,
+                VideoInput::PreEncoded(tracks) => tracks
+                    .iter()
+                    .map(|t| (t.name.clone(), t.config.clone()))
+                    .collect(),
+            };
+            state.catalog.set_video(Video {
+                renditions: configs,
+                display: None,
+                rotation,
+                flip: None,
+            })?;
+        }
+        Ok(())
     }
 
     /// Removes video from the broadcast.
@@ -615,6 +662,12 @@ struct State {
     active_video: HashMap<String, ActiveVideoPipeline>,
     active_audio: HashMap<String, AudioEncoderPipeline>,
     stats: Option<crate::stats::EncodeStats>,
+    /// Publisher for the capture-wall-clock metadata track, if enabled.
+    metadata: Option<MetadataPublisher>,
+    /// Display rotation (degrees, clockwise) advertised in the catalog's
+    /// `Video.rotation` so subscribers can orient the decoded frames without
+    /// the sender transforming pixels. `None` means 0° (no rotation).
+    video_rotation: Option<f64>,
 }
 
 impl State {
@@ -628,6 +681,8 @@ impl State {
             active_video: HashMap::new(),
             active_audio: HashMap::new(),
             stats: None,
+            metadata: None,
+            video_rotation: None,
         }
     }
 }
@@ -658,6 +713,7 @@ impl State {
         // Try video first.
         match self.video.as_mut() {
             Some(VideoInput::Renditions(renditions)) if renditions.contains_rendition(&name) => {
+                renditions.metadata = self.metadata.clone();
                 let pipeline =
                     renditions.start_encoder(&name, track.clone(), self.stats.clone())?;
                 self.active_video.insert(
@@ -947,6 +1003,8 @@ pub struct VideoRenditions {
     #[debug(skip)]
     renditions: HashMap<String, VideoRenditionEntry>,
     shutdown_token: CancellationToken,
+    #[debug(skip)]
+    metadata: Option<MetadataPublisher>,
 }
 
 impl VideoRenditions {
@@ -984,6 +1042,7 @@ impl VideoRenditions {
             source,
             renditions: HashMap::new(),
             shutdown_token,
+            metadata: None,
         }
     }
 
@@ -1073,6 +1132,7 @@ impl VideoRenditions {
             encoder,
             sink,
             crate::stats::EncodeOpts { stats },
+            self.metadata.clone(),
         ))
     }
 }
@@ -1424,7 +1484,7 @@ mod tests {
         let mut consumer = producer.consume();
         let sink = MoqPacketSink::new(producer);
 
-        let _pipeline = VideoEncoderPipeline::new(source, encoder, sink, Default::default());
+        let _pipeline = VideoEncoderPipeline::new(source, encoder, sink, Default::default(), None);
 
         let result = tokio::time::timeout(timeout, consumer.next_group()).await;
 

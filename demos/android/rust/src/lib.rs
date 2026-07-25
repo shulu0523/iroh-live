@@ -429,7 +429,7 @@ fn start_h264_impl(cam_w: u32, cam_h: u32) -> Result<jlong> {
 
     let (sink, pipe_source) = media_pipe(32);
     let encoder_pipeline =
-        VideoEncoderPipeline::new(shared_source, encoder, sink, Default::default());
+        VideoEncoderPipeline::new(shared_source, encoder, sink, Default::default(), None);
 
     let decode_config = DecodeConfig::default();
     let decoder = VideoDecoderPipeline::new::<DynamicVideoDecoder>(

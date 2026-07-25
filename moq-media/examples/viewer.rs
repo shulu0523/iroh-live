@@ -463,6 +463,7 @@ impl Tile {
                     moq_media::stats::EncodeOpts {
                         stats: Some(self.publish_stats.clone()),
                     },
+                    None,
                 );
 
                 let decode_config = DecodeConfig {
@@ -481,6 +482,7 @@ impl Tile {
                             timeline: self.timeline.clone(),
                         },
                         sync: None, // Viewer uses standalone pipeline, no shared sync
+                        capture_wall_map: None,
                     },
                 ) {
                     Ok(d) => d,

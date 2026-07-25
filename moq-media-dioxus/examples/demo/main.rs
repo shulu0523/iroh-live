@@ -245,7 +245,7 @@ fn start_pipeline(
             let encoder_name = encoder.name().to_string();
             let config = encoder.config();
             let (sink, pipe_source) = media_pipe(32);
-            let enc = VideoEncoderPipeline::new(source, encoder, sink, Default::default());
+            let enc = VideoEncoderPipeline::new(source, encoder, sink, Default::default(), None);
 
             let decode_config = DecodeConfig {
                 backend,

@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -239,6 +240,14 @@ pub struct RemoteBroadcast {
     /// broadcast and passed to video decode pipelines when
     /// [`SyncMode::Synced`] is active.
     sync: crate::sync::Sync,
+    /// Shared `pts → capture_wall` map populated by the metadata-track
+    /// subscriber and read by the video decode loop for end-to-end latency.
+    #[debug(skip)]
+    meta_map: crate::metadata::CaptureWallMap,
+    /// Guards `ensure_metadata` so the metadata-subscription retry loop is
+    /// spawned at most once.
+    #[debug(skip)]
+    meta_started: Arc<AtomicBool>,
 }
 
 /// Point-in-time snapshot of a broadcast's catalog.
@@ -394,7 +403,67 @@ impl RemoteBroadcast {
             shutdown,
             stats: crate::stats::SubscribeStats::default(),
             sync,
+            meta_map: crate::metadata::new_capture_wall_map(),
+            meta_started: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Best-effort: subscribe to the capture-wall-clock metadata track and
+    /// start draining it into [`meta_map`](Self::meta_map) so the video decode
+    /// loop can compute true end-to-end (capture → display) latency.
+    ///
+    /// Idempotent: the first call spawns a single background task. That task
+    /// retries the subscription with exponential backoff until it succeeds or
+    /// the broadcast is shut down. This replaces the previous one-shot attempt,
+    /// which permanently disabled e2e latency on a transient "track not yet
+    /// published" race at call-setup time (the sender's `create_track` and the
+    /// receiver's first `subscribe_track` could lose the startup race).
+    ///
+    /// If the sender never publishes a metadata track (older peer), the task
+    /// keeps retrying until shutdown and e2e latency simply stays unavailable
+    /// (`None`).
+    fn ensure_metadata(&self) {
+        // Only ever spawn one retry loop; subsequent calls are no-ops.
+        if self.meta_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let consumer = self.broadcast.clone();
+        let map = self.meta_map.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                match consumer
+                    .subscribe_track(&crate::metadata::meta_track())
+                    .anyerr()
+                {
+                    Ok(consumer) => {
+                        // Tie the drain task to the broadcast shutdown token so
+                        // it stops immediately on teardown instead of spinning
+                        // on a dead session and logging transport errors.
+                        let sub = crate::metadata::MetadataSubscriber::new(consumer);
+                        let shutdown = shutdown.clone();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                () = sub.run(map) => {}
+                                () = shutdown.cancelled() => {}
+                            }
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "metadata track not yet available, retrying (e2e latency disabled until then): {e:#}"
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                    }
+                }
+            }
+        });
     }
 
     /// Returns the name of this broadcast.
@@ -425,6 +494,7 @@ impl RemoteBroadcast {
         PipelineContext {
             stats: self.stats.decode_stats(),
             sync,
+            capture_wall_map: Some(self.meta_map.clone()),
         }
     }
 
@@ -535,6 +605,7 @@ impl RemoteBroadcast {
         playback_config: &DecodeConfig,
         track_name: &str,
     ) -> Result<VideoTrack> {
+        self.ensure_metadata();
         let max_latency = self.playback_policy.max_latency;
         let catalog = self.catalog();
         let video = &catalog.video;
@@ -733,6 +804,7 @@ impl RemoteBroadcast {
         &self,
         track_name: &str,
     ) -> Result<(MoqPacketSource, hang::catalog::VideoConfig)> {
+        self.ensure_metadata();
         let catalog = self.catalog();
         let config = catalog
             .video

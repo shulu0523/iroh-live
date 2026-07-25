@@ -315,13 +315,39 @@ fn decode_loop(
             };
 
             let decode_start = Instant::now();
+
+            // Resolve the sender's capture wall-clock for this packet's PTS so
+            // the decoded frame can carry true end-to-end latency information.
+            let capture_wall = opts
+                .capture_wall_map
+                .as_ref()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.get(&(packet.timestamp.as_millis() as u64)).copied());
+
+            // Arrival-based one-way delay: measured *now*, at packet arrival,
+            // before the jitter buffer and playout scheduler equalize timing.
+            // A display-time measurement would be a constant (PTS pacing
+            // cancels the capture clock), so this is the only point where the
+            // value still reflects real network jitter. The absolute number
+            // includes the unsynchronized inter-device clock offset (can be
+            // negative); only its variation over time is meaningful.
+            let owd_ms = capture_wall.map(|cw| {
+                let arrival_wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                arrival_wall.saturating_sub(i64::try_from(cw).unwrap_or(i64::MAX))
+            });
+
             decoder.push_packet(packet)?;
 
             'pop: loop {
                 match decoder.pop_frame() {
-                    Ok(Some(frame)) => {
+                    Ok(Some(mut frame)) => {
                         let decoded = Instant::now();
                         stats.render.decode_ms.record_ms(decoded - decode_start);
+                        frame.capture_wall = capture_wall;
+                        frame.owd_ms = owd_ms;
                         let mut meta = meta.clone();
                         meta.decoded = Some(decoded);
                         meta.pts = frame.timestamp;

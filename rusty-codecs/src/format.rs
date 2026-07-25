@@ -584,6 +584,35 @@ pub struct VideoFrame {
     /// Lazy RGBA cache for rendering and legacy accessors.
     #[debug(skip)]
     cached_rgba: OnceLock<RgbaImage>,
+
+    /// Wall-clock capture timestamp in milliseconds since the Unix epoch.
+    ///
+    /// Stamped by the video encoder pipeline at the moment a captured frame
+    /// is handed to the encoder (the capture → encode handoff, which is
+    /// within a few milliseconds of the true camera capture time). The
+    /// receiver uses it together with the local draw time to compute true
+    /// end-to-end (capture → remote display) latency.
+    ///
+    /// `None` when unavailable, e.g. for pre-encoded sources where no real
+    /// capture time exists. The value is an absolute wall-clock epoch (ms)
+    /// so it can be compared directly against the receiver's
+    /// `performance.timeOrigin + performance.now()` in the frontend.
+    pub capture_wall: Option<u64>,
+
+    /// Arrival-based one-way delay in milliseconds, measured on the receiver.
+    ///
+    /// Computed by the video decode loop at the moment the encoded packet
+    /// arrives: `receiver_wall_now − capture_wall`. Unlike a display-time
+    /// measurement (which the playout scheduler turns into a constant), this
+    /// value varies with real network conditions, so its *changes* reflect
+    /// genuine network jitter and congestion.
+    ///
+    /// The absolute value still includes the unsynchronized clock offset
+    /// between the two devices and can therefore be negative; only its
+    /// variation over time is meaningful. `None` when the sender's capture
+    /// wall-clock is unavailable (metadata track missing) or for locally
+    /// produced frames.
+    pub owd_ms: Option<i64>,
 }
 
 impl Clone for VideoFrame {
@@ -593,6 +622,8 @@ impl Clone for VideoFrame {
             data: self.data.clone(),
             timestamp: self.timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: self.capture_wall,
+            owd_ms: self.owd_ms,
         }
     }
 }
@@ -608,6 +639,8 @@ impl VideoFrame {
             },
             timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: None,
+            owd_ms: None,
         }
     }
 
@@ -624,6 +657,8 @@ impl VideoFrame {
             data: FrameData::Packed { pixel_format, data },
             timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: None,
+            owd_ms: None,
         }
     }
 
@@ -645,6 +680,8 @@ impl VideoFrame {
             },
             timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: None,
+            owd_ms: None,
         }
     }
 
@@ -665,6 +702,8 @@ impl VideoFrame {
             },
             timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: None,
+            owd_ms: None,
         }
     }
 
@@ -677,6 +716,8 @@ impl VideoFrame {
             data: FrameData::Nv12(planes),
             timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: None,
+            owd_ms: None,
         }
     }
 
@@ -694,6 +735,8 @@ impl VideoFrame {
             data: FrameData::I420 { y, u, v },
             timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: None,
+            owd_ms: None,
         }
     }
 
@@ -705,6 +748,8 @@ impl VideoFrame {
             data: FrameData::Gpu(gpu),
             timestamp,
             cached_rgba: OnceLock::new(),
+            capture_wall: None,
+            owd_ms: None,
         }
     }
 

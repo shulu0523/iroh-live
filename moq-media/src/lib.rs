@@ -13,6 +13,7 @@ pub mod audio_file_source;
 mod audio_file_symphonia;
 pub mod catalog;
 pub mod chat;
+pub mod metadata;
 pub mod frame_channel;
 pub mod net;
 pub mod pipeline;

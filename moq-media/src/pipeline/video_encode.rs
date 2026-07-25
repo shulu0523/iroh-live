@@ -1,12 +1,13 @@
 use std::{
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, info_span, warn};
 
 use crate::{
+    metadata::MetadataPublisher,
     traits::{PreEncodedVideoSource, VideoEncoder, VideoSource},
     transport::PacketSink,
     util::spawn_thread,
@@ -27,6 +28,7 @@ impl VideoEncoderPipeline {
         mut encoder: impl VideoEncoder,
         mut sink: impl PacketSink,
         opts: crate::stats::EncodeOpts,
+        meta: Option<MetadataPublisher>,
     ) -> Self {
         let stats = opts.stats;
         let shutdown = CancellationToken::new();
@@ -82,7 +84,7 @@ impl VideoEncoderPipeline {
                             break;
                         }
                     };
-                    let Some(frame) = frame else {
+                    let Some(mut frame) = frame else {
                         // No frame available yet. Short backoff to avoid spinning
                         // while still picking up frames promptly. A full interval
                         // sleep here would halve the effective FPS.
@@ -92,6 +94,16 @@ impl VideoEncoderPipeline {
                     {
                         last_gpu = frame.is_gpu();
                         let encode_start = Instant::now();
+
+                        // Stamp the capture wall-clock at the capture → encode
+                        // handoff (within a few ms of the true camera capture)
+                        // so the receiver can compute end-to-end latency.
+                        let capture_wall = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        frame.capture_wall = Some(capture_wall);
+
                         if let Err(err) = encoder.push_frame(frame) {
                             error!("encoder push_frame failed: {err:#}");
                             break;
@@ -105,6 +117,14 @@ impl VideoEncoderPipeline {
                                     }
                                     first = false;
                                     total_bytes += pkt.payload.len() as u64;
+
+                                    // Publish the (pts → capture_wall) mapping on
+                                    // the metadata track so the receiver can
+                                    // resolve end-to-end latency.
+                                    if let Some(ref meta) = meta {
+                                        let _ = meta.write(pkt.timestamp.as_millis() as u64, capture_wall);
+                                    }
+
                                     if let Err(err) = sink.write(pkt) {
                                         debug!("sink closed: {err:#}");
                                         sink_closed = true;

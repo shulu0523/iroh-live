@@ -39,6 +39,15 @@ pub struct PipelineContext {
     /// frame, replacing PTS-cadence pacing. When `None`, the legacy
     /// `FramePacer` is used instead.
     pub sync: Option<crate::sync::Sync>,
+
+    /// Shared `pts → capture_wall` map used to compute true end-to-end
+    /// (capture → display) latency.
+    ///
+    /// Populated by the metadata-track subscriber and read by the decode
+    /// loop, which resolves each incoming packet's PTS to the sender's
+    /// wall-clock capture time and stamps it on the decoded `VideoFrame`.
+    /// `None` disables end-to-end latency tracking.
+    pub capture_wall_map: Option<crate::metadata::CaptureWallMap>,
 }
 
 /// Forwards packets from an async [`PacketSource`] into an mpsc channel.

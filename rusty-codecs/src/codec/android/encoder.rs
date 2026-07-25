@@ -4,7 +4,7 @@
 //! frames are converted to NV12 and copied into MediaCodec input buffers;
 //! output is collected as Annex B NAL units.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, time::Duration, time::Instant};
 
 use anyhow::{Context, Result};
 use ndk::media::media_codec::{
@@ -51,6 +51,8 @@ pub struct AndroidEncoder {
     packet_buf: VecDeque<EncodedFrame>,
     /// Consecutive error counter for reset logic.
     consecutive_errors: u32,
+    /// Frame counter used to throttle stage-timing logs (see `push_frame`).
+    stage_timing_counter: u64,
 }
 
 // SAFETY: MediaCodec can be moved between threads. The NDK requires callers
@@ -106,6 +108,7 @@ impl AndroidEncoder {
             avcc: None,
             packet_buf: VecDeque::new(),
             consecutive_errors: 0,
+            stage_timing_counter: 0,
         })
     }
 
@@ -295,10 +298,13 @@ impl VideoEncoder for AndroidEncoder {
     }
 
     fn push_frame(&mut self, frame: VideoFrame) -> Result<()> {
+        let t_scale = Instant::now();
         let frame = self.scale_if_needed(frame)?;
+        let scale_ms = t_scale.elapsed().as_secs_f64() * 1000.0;
         let [w, h] = frame.dimensions;
 
         // Convert to NV12 for MediaCodec's COLOR_FormatYUV420SemiPlanar.
+        let t_conv = Instant::now();
         let nv12_buf: Vec<u8> = match &frame.data {
             crate::format::FrameData::Packed { pixel_format, data } => {
                 pixel_format_to_nv12(data, w, h, *pixel_format)?.into_contiguous()
@@ -317,9 +323,11 @@ impl VideoEncoder for AndroidEncoder {
                     .into_contiguous()
             }
         };
+        let convert_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
 
         let timestamp_us = frame.timestamp.as_micros() as u64;
 
+        let t_drain = Instant::now();
         if let Err(e) = self.submit_input(&nv12_buf, timestamp_us) {
             self.consecutive_errors += 1;
             if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
@@ -335,6 +343,20 @@ impl VideoEncoder for AndroidEncoder {
                 self.try_reset()?;
             }
             return Err(e);
+        }
+        let drain_ms = t_drain.elapsed().as_secs_f64() * 1000.0;
+
+        // Throttled stage-timing log to confirm where `encMs` is spent
+        // (scale / RGBA→NV12 soft-convert / blocking drain). See
+        // docs/av-call-latency-fps-analysis.md §9.8 assumptions (a)(b).
+        self.stage_timing_counter = self.stage_timing_counter.wrapping_add(1);
+        if self.stage_timing_counter % 60 == 0 {
+            tracing::info!(
+                scale_ms = format!("{scale_ms:.1}"),
+                convert_ms = format!("{convert_ms:.1}"),
+                drain_ms = format!("{drain_ms:.1}"),
+                "android encode stage timing (scale / nv12-convert / drain)"
+            );
         }
 
         Ok(())
